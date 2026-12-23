@@ -1,0 +1,84 @@
+// Canonical DCTL Asset: assets/Filmic_RollOff.dctl
+// Deploy via Resolve 21.2+ MCP `write_dctl` tool using a unique project/version filename.
+DEFINE_UI_PARAMS(p_Contrast, Contrast Slope, DCTLUI_SLIDER_FLOAT, 1.08, 0.80, 1.40, 0.01)
+DEFINE_UI_PARAMS(p_Pivot, Midgray Pivot, DCTLUI_SLIDER_FLOAT, 0.40, 0.18, 0.60, 0.01)
+DEFINE_UI_PARAMS(p_HighlightRoll, Highlight Soft Roll, DCTLUI_SLIDER_FLOAT, 0.35, 0.00, 1.00, 0.01)
+DEFINE_UI_PARAMS(p_ColorDensity, Film Color Density, DCTLUI_SLIDER_FLOAT, 0.15, 0.00, 0.50, 0.01)
+DEFINE_UI_PARAMS(p_SkinProtect, Skin Tone Protect, DCTLUI_SLIDER_FLOAT, 0.80, 0.00, 1.00, 0.01)
+DEFINE_UI_PARAMS(p_SplitWarmCool, Split Warm-Cool, DCTLUI_SLIDER_FLOAT, 0.00, -0.08, 0.08, 0.005)
+
+__DEVICE__ float smooth_step(float edge0, float edge1, float x) {
+    float denom = _fmaxf(edge1 - edge0, 1e-5f);
+    float t = _fminf(_fmaxf((x - edge0) / denom, 0.0f), 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+__DEVICE__ float apply_contrast_and_rolloff(float x, float contrast, float pivot, float roll) {
+    // Out-of-gamut negative values pass through linearly: no NaN, no sign flip, C0 continuous at 0
+    if (x <= 0.0f) {
+        return x;
+    }
+    float c = pivot * _powf(x / pivot, contrast);
+    float knee = 0.75f;
+    if (c > knee && roll > 0.0f) {
+        float excess = c - knee;
+        c = knee + (excess / (1.0f + excess * roll * 2.0f));
+    }
+    return c;
+}
+
+__DEVICE__ float compute_skin_mask(float r_pos, float g_pos, float b_pos, float luma, float sat) {
+    float cr = r_pos - luma;
+    float cb = b_pos - luma;
+    float chroma_mag = _hypotf(cr, cb);
+    if (chroma_mag < 1e-4f) {
+        return 0.0f;
+    }
+    float angle = _atan2f(-cb, cr);
+    float angle_dist = _fabs(angle - 0.56f);
+    float hue_gate = 1.0f - smooth_step(0.22f, 0.55f, angle_dist);
+    float sat_gate = smooth_step(0.05f, 0.15f, sat) * (1.0f - smooth_step(0.65f, 0.88f, sat));
+    float luma_gate = smooth_step(0.04f, 0.12f, luma);
+    return hue_gate * sat_gate * luma_gate;
+}
+
+__DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, float p_R, float p_G, float p_B) {
+    float r = apply_contrast_and_rolloff(p_R, p_Contrast, p_Pivot, p_HighlightRoll);
+    float g = apply_contrast_and_rolloff(p_G, p_Contrast, p_Pivot, p_HighlightRoll);
+    float b = apply_contrast_and_rolloff(p_B, p_Contrast, p_Pivot, p_HighlightRoll);
+
+    float r_pos = _fmaxf(r, 0.0f);
+    float g_pos = _fmaxf(g, 0.0f);
+    float b_pos = _fmaxf(b, 0.0f);
+    float max_pos = _fmaxf(r_pos, _fmaxf(g_pos, b_pos));
+    float min_pos = _fminf(r_pos, _fminf(g_pos, b_pos));
+    float sat = (max_pos - min_pos) / _fmaxf(max_pos, 0.02f);
+    sat = _fminf(_fmaxf(sat, 0.0f), 1.0f);
+
+    float luma = 0.2126f * r_pos + 0.7152f * g_pos + 0.0722f * b_pos;
+    float skin_mask = compute_skin_mask(r_pos, g_pos, b_pos, luma, sat);
+    float effect_scale = 1.0f - (skin_mask * _fminf(_fmaxf(p_SkinProtect, 0.0f), 1.0f));
+
+    float density_atten = sat * p_ColorDensity * 0.30f * effect_scale;
+    float density_factor = _fminf(_fmaxf(1.0f - density_atten, 0.75f), 1.0f);
+
+    r = (r > 0.0f) ? (r * density_factor) : r;
+    g = (g > 0.0f) ? (g * density_factor) : g;
+    b = (b > 0.0f) ? (b * density_factor) : b;
+
+    // Gamut-gated, pivot-symmetric split toning:
+    // min_raw <= 0 -> gamut_gate == 0 (never flips negative channels positive, nor pushes positive channels <= 0)
+    if (_fabs(p_SplitWarmCool) > 1e-5f) {
+        float min_raw = _fminf(r, _fminf(g, b));
+        float gamut_gate = smooth_step(0.0f, 0.095f, min_raw);
+        float black_guard = smooth_step(0.0f, 0.06f, luma);
+        float shadow_w = black_guard * (1.0f - smooth_step(0.06f, p_Pivot, luma));
+        float highlight_w = smooth_step(p_Pivot, _fminf(p_Pivot + 0.45f, 0.95f), luma);
+        float delta = (highlight_w - shadow_w) * p_SplitWarmCool * effect_scale * gamut_gate;
+        r += delta;
+        b -= delta;
+        g -= delta * ((0.2126f - 0.0722f) / 0.7152f);
+    }
+
+    return make_float3(r, g, b);
+}
